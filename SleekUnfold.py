@@ -349,31 +349,40 @@ def _unroll_uv_isometric(face, samples=400):
 
     u_min, u_max = bbox.minPoint.x, bbox.maxPoint.x
     v_min, v_max = bbox.minPoint.y, bbox.maxPoint.y
-    if abs(u_max - u_min) < 1e-6 or abs(v_max - v_min) < 1e-6:
+    u_span = u_max - u_min
+    v_span = v_max - v_min
+    if abs(u_span) < 1e-6 or abs(v_span) < 1e-6:
         return None
 
     u_mid = (u_min + u_max) * 0.5
     v_mid = (v_min + v_max) * 0.5
-    mid_param = adsk.core.Point2D.create(u_mid, v_mid)
 
-    # Verify U and V are orthogonal (extruded curve / cylinder)
-    ok, du, dv = evaluator.getFirstDerivative(mid_param)
-    if not ok:
-        return None
-    du_v = (du.x, du.y, du.z)
-    dv_v = (dv.x, dv.y, dv.z)
-    cos_ang = abs(v3_dot(du_v, dv_v)) / (v3_norm_safe(du_v) * v3_norm_safe(dv_v))
-    if cos_ang > 0.02:
-        return None
+    # Verify U and V are orthogonal across a 3x3 grid on the face domain (rejects twisted/skewed surfaces)
+    du_mid = dv_mid = None
+    for fu in (0.1, 0.5, 0.9):
+        for fv in (0.1, 0.5, 0.9):
+            param = adsk.core.Point2D.create(u_min + u_span * fu, v_min + v_span * fv)
+            ok, du, dv = evaluator.getFirstDerivative(param)
+            if not ok:
+                return None
+            du_v = (du.x, du.y, du.z)
+            dv_v = (dv.x, dv.y, dv.z)
+            if v3_norm(du_v) < 1e-9 or v3_norm(dv_v) < 1e-9:
+                return None
+            cos_ang = abs(v3_dot(du_v, dv_v)) / (v3_norm_safe(du_v) * v3_norm_safe(dv_v))
+            if cos_ang > 0.02:
+                return None
+            if fu == 0.5 and fv == 0.5:
+                du_mid, dv_mid = du_v, dv_v
 
-    # Check handedness against outward face normal to avoid mirroring
+    # Check handedness against outward BRepFace normal to prevent mirroring.
+    # Note: BRepFace.evaluator.getNormalAtParameter ALREADY accounts for face.isParamReversed.
     flip_u = False
+    mid_param = adsk.core.Point2D.create(u_mid, v_mid)
     n_ok, n_mid = evaluator.getNormalAtParameter(mid_param)
-    if n_ok and n_mid:
+    if n_ok and n_mid and du_mid and dv_mid:
         n_out = (n_mid.x, n_mid.y, n_mid.z)
-        if face.isParamReversed:
-            n_out = v3_scale(n_out, -1.0)
-        if v3_dot(v3_cross(du_v, dv_v), n_out) < 0.0:
+        if v3_dot(v3_cross(du_mid, dv_mid), n_out) < 0.0:
             flip_u = True
 
     def build_arc_table(is_u, fixed_val):
@@ -381,9 +390,9 @@ def _unroll_uv_isometric(face, samples=400):
         for k in range(samples + 1):
             frac = k / float(samples)
             if is_u:
-                params.append(adsk.core.Point2D.create(u_min + (u_max - u_min) * frac, fixed_val))
+                params.append(adsk.core.Point2D.create(u_min + u_span * frac, fixed_val))
             else:
-                params.append(adsk.core.Point2D.create(fixed_val, v_min + (v_max - v_min) * frac))
+                params.append(adsk.core.Point2D.create(fixed_val, v_min + v_span * frac))
         s_ok, pts = evaluator.getPointsAtParameters(params)
         if not s_ok or len(pts) != samples + 1:
             return None
@@ -404,11 +413,35 @@ def _unroll_uv_isometric(face, samples=400):
     if s_u[-1] < 1e-6 or s_v[-1] < 1e-6:
         return None
 
-    # Ensure constant arc lengths across opposite edges (accepts cylinders/extrusions, rejects cones/spheres)
-    if (abs(s_u_min[-1] - s_u[-1]) / s_u[-1] > 0.01 or
-            abs(s_u_max[-1] - s_u[-1]) / s_u[-1] > 0.01 or
-            abs(s_v_min[-1] - s_v[-1]) / s_v[-1] > 0.01 or
-            abs(s_v_max[-1] - s_v[-1]) / s_v[-1] > 0.01):
+    # Verify E(u) and G(v) are separable pointwise across the entire domain (rejects cones/spheres/domes)
+    def tables_match(t1, t2, tol=0.005):
+        ref = max(t1[-1], t2[-1], 1e-9)
+        for a, b in zip(t1, t2):
+            if abs(a - b) / ref > tol:
+                return False
+        return True
+
+    if (not tables_match(s_u_min, s_u) or
+            not tables_match(s_u_max, s_u) or
+            not tables_match(s_v_min, s_v) or
+            not tables_match(s_v_max, s_v)):
+        return None
+
+    u_tol = max(1e-4, abs(u_span) * 1e-3)
+    v_tol = max(1e-4, abs(v_span) * 1e-3)
+    two_pi = 2.0 * math.pi
+
+    def unwrap_param(val, lo, hi, tol, is_u, other_val, target_pt):
+        if lo - tol <= val <= hi + tol:
+            return max(lo, min(hi, val))
+        # Handle periodic seam wrap (e.g. cylinder angle shifted by +/- 2*pi)
+        for shift in (-two_pi, two_pi):
+            cand = val + shift
+            if lo - tol <= cand <= hi + tol:
+                p2d = adsk.core.Point2D.create(cand, other_val) if is_u else adsk.core.Point2D.create(other_val, cand)
+                ok_p, p3d = evaluator.getPointAtParameter(p2d)
+                if ok_p and p3d and v3_dist((p3d.x, p3d.y, p3d.z), target_pt) < 1e-3:
+                    return max(lo, min(hi, cand))
         return None
 
     def interp(val, lo, hi, table):
@@ -432,16 +465,23 @@ def _unroll_uv_isometric(face, samples=400):
         path_data = _extract_loop_path_data(loop, face)
         loop_2d = []
         for edge_data in path_data:
-            pts3d = [adsk.core.Point3D.create(p[0], p[1], p[2]) for p in edge_data['pts']]
+            pts_raw = edge_data['pts']
+            pts3d = [adsk.core.Point3D.create(p[0], p[1], p[2]) for p in pts_raw]
             p_ok, uv_pts = evaluator.getParametersAtPoints(pts3d)
             if not p_ok or len(uv_pts) != len(pts3d):
                 return None
             edge_2d = []
-            for uv in uv_pts:
-                x = interp(uv.x, u_min, u_max, s_u)
+            for idx_pt, uv in enumerate(uv_pts):
+                u_val = unwrap_param(uv.x, u_min, u_max, u_tol, True, uv.y, pts_raw[idx_pt])
+                if u_val is None:
+                    return None
+                v_val = unwrap_param(uv.y, v_min, v_max, v_tol, False, u_val, pts_raw[idx_pt])
+                if v_val is None:
+                    return None
+                x = interp(u_val, u_min, u_max, s_u)
                 if flip_u:
                     x = s_u[-1] - x
-                y = interp(uv.y, v_min, v_max, s_v)
+                y = interp(v_val, v_min, v_max, s_v)
                 edge_2d.append((x, y))
             loop_2d.append(edge_2d)
         loops_2d.append(loop_2d)
@@ -449,15 +489,16 @@ def _unroll_uv_isometric(face, samples=400):
     return loops_2d
 
 
-def unroll_exact_cad_boundary(face, distortion_balance=50.0):
+def unroll_exact_cad_boundary_with_mode(face, distortion_balance=50.0):
     """
-    Pure mathematical boundary tracer. Extracts exact CAD edges for outer and inner loops,
-    computes true geodesic curvature integration, and anchors inner loops to the outer loop.
+    Unrolls a single face and returns (loops_2d, mode_label).
+    Uses exact planar projection, exact 1:1 UV isometric arc-length unrolling for
+    single-curvature faces (outer + inner loops), or geodesic fallback otherwise.
     """
     # 1. Exact Planar Face Handling
     try:
         if face.geometry.surfaceType == adsk.core.SurfaceTypes.PlaneSurfaceType:
-            return _unroll_planar(face)
+            return _unroll_planar(face), 'exact_planar'
     except Exception:
         pass
 
@@ -465,7 +506,7 @@ def unroll_exact_cad_boundary(face, distortion_balance=50.0):
     try:
         uv_loops = _unroll_uv_isometric(face)
         if uv_loops:
-            return uv_loops
+            return uv_loops, 'exact_uv'
     except Exception:
         pass
 
@@ -478,11 +519,11 @@ def unroll_exact_cad_boundary(face, distortion_balance=50.0):
             inner_loops.append(loop)
             
     if not outer_loop:
-        return []
+        return [], 'none'
     
     outer_path_data = _extract_loop_path_data(outer_loop, face)
     if not outer_path_data:
-        return []
+        return [], 'none'
     
     loops_2d = []
     
@@ -490,9 +531,9 @@ def unroll_exact_cad_boundary(face, distortion_balance=50.0):
     loops_2d.append(outer_edges_2d)
     
     if not inner_loops:
-        return loops_2d
+        return loops_2d, 'approx_geodesic'
         
-    # Gather flat point arrays for exact 1:1 affine feature anchoring
+    # Gather flat point arrays for affine feature anchoring
     outer_pts_3d = []
     for edge in outer_path_data:
         outer_pts_3d.extend(edge['pts'][:-1])
@@ -502,7 +543,7 @@ def unroll_exact_cad_boundary(face, distortion_balance=50.0):
         outer_pts_2d.extend(edge[:-1])
         
     if len(outer_pts_3d) < 3:
-        return loops_2d
+        return loops_2d, 'approx_geodesic'
         
     # Find P_A and P_B (furthest points to define a stable global baseline)
     max_d = -1
@@ -525,8 +566,6 @@ def unroll_exact_cad_boundary(face, distortion_balance=50.0):
     U_3d = v3_normalize(v3_sub(P_B, P_A))
     s, n_face = face.evaluator.getNormalAtPoint(face.pointOnFace)
     N_out = (n_face.x, n_face.y, n_face.z)
-    if face.isParamReversed:
-        N_out = (-N_out[0], -N_out[1], -N_out[2])
     V_3d = v3_normalize(v3_cross(N_out, U_3d))
     
     # Create 2D orthogonal basis
@@ -572,6 +611,11 @@ def unroll_exact_cad_boundary(face, distortion_balance=50.0):
             inner_edges.append(edge_2d)
         loops_2d.append(inner_edges)
         
+    return loops_2d, 'approx_geodesic'
+
+
+def unroll_exact_cad_boundary(face, distortion_balance=50.0):
+    loops_2d, _ = unroll_exact_cad_boundary_with_mode(face, distortion_balance)
     return loops_2d
 
 # ------------------------------------------------------------------------------
@@ -605,15 +649,17 @@ def get_face_polar_angle(face):
         pass
     return 0.0
 
-def process_and_stack_faces(faces, distortion_balance):
+def process_and_stack_faces_with_info(faces, distortion_balance):
     faces_sorted = sorted(faces, key=get_face_polar_angle)
     all_loops_2d = []
+    modes = []
     current_y = 0.0
     
     for f in faces_sorted:
-        loops_2d = unroll_exact_cad_boundary(f, distortion_balance)
+        loops_2d, mode = unroll_exact_cad_boundary_with_mode(f, distortion_balance)
         if not loops_2d:
             continue
+        modes.append(mode)
             
         min_y = float('inf')
         max_y = float('-inf')
@@ -634,6 +680,10 @@ def process_and_stack_faces(faces, distortion_balance):
         all_loops_2d.extend(loops_2d)
         current_y += h
         
+    return all_loops_2d, modes
+
+def process_and_stack_faces(faces, distortion_balance):
+    all_loops_2d, _ = process_and_stack_faces_with_info(faces, distortion_balance)
     return all_loops_2d
 
 def get_face_center_and_offset(face):
@@ -665,7 +715,19 @@ def clear_preview():
         pass
     _cg_group = None
 
-def update_preview(app, faces, distortion_balance):
+def format_status_text(modes, width_mm, height_mm):
+    if 'approx_geodesic' in modes:
+        mode_str = '<b>Mode:</b> Approximate Fallback (double-curved/non-orthogonal; verify inner holes)'
+    elif 'exact_uv' in modes:
+        mode_str = '<b>Mode:</b> 1:1 Exact UV Unroll (outer + inner holes)'
+    elif 'exact_planar' in modes:
+        mode_str = '<b>Mode:</b> 1:1 Exact Planar'
+    else:
+        mode_str = '<b>Mode:</b> Ready'
+    size_str = '<b>Flat Size:</b> {:.2f} mm x {:.2f} mm'.format(width_mm, height_mm)
+    return mode_str + '<br>' + size_str
+
+def update_preview(app, faces, distortion_balance, status_input=None):
     global _cg_group
     clear_preview()
     
@@ -677,9 +739,11 @@ def update_preview(app, faces, distortion_balance):
         if not root_comp:
             return
             
-        loops_2d = process_and_stack_faces(faces, distortion_balance)
+        loops_2d, modes = process_and_stack_faces_with_info(faces, distortion_balance)
         if not loops_2d:
             clear_preview()
+            if status_input:
+                status_input.formattedText = 'Unable to extract boundary from selected face.'
             app.activeViewport.refresh()
             return
 
@@ -694,6 +758,11 @@ def update_preview(app, faces, distortion_balance):
                     max_y = max(max_y, p[1])
         ox = (min_x + max_x) / 2.0
         oy = (min_y + max_y) / 2.0
+
+        if status_input:
+            width_mm = (max_x - min_x) * 10.0
+            height_mm = (max_y - min_y) * 10.0
+            status_input.formattedText = format_status_text(modes, width_mm, height_mm)
         
         offset_x, offset_y, _ = get_face_center_and_offset(faces[0])
         
@@ -724,11 +793,11 @@ def update_preview(app, faces, distortion_balance):
 # Fusion Sketch Generation Engine (Smart Linearity RDP + Auto unfold# Naming)
 # ------------------------------------------------------------------------------
 
-def rdp_smart(points, straight_tol=0.005, curve_tol=0.005):
+def rdp_smart(points, straight_tol=0.001, curve_tol=0.001):
     """
     Smart RDP Reduction:
-    Straight lines get reduced to EXACTLY 2 points (zero intermediate control points for fast workability).
-    Curves get smooth lightweight points (0.05 mm precision).
+    Straight lines get reduced to EXACTLY 2 points (0.01 mm tolerance).
+    Curves get smooth lightweight points (0.01 mm precision).
     """
     if len(points) < 3:
         return points
@@ -750,7 +819,7 @@ def rdp_smart(points, straight_tol=0.005, curve_tol=0.005):
             if d > dmax:
                 dmax = d
 
-    # 1. Straight line check: if max deviation is less than 0.05 mm, return EXACTLY 2 POINTS
+    # 1. Straight line check: if max deviation is below tolerance, return EXACTLY 2 POINTS
     if dmax < straight_tol:
         return [p0, p1]
 
@@ -825,38 +894,62 @@ def create_unwrapped_sketch(app, loops_2d, face=None, face_name="Surface"):
     try:
         for loop_edges in loops_2d:
             splines = []
+            closed_single = False
             for edge_pts in loop_edges:
                 valid_pts = [(float(p[0] - ox + offset_x), float(p[1] - oy + offset_y)) for p in edge_pts
                              if len(p) >= 2 and is_valid_num(p[0]) and is_valid_num(p[1])]
                 
                 if len(valid_pts) < 2:
                     continue
+
+                is_closed_edge = (len(loop_edges) == 1 and v2_dist(valid_pts[0], valid_pts[-1]) < 1e-3)
                     
                 clean = [valid_pts[0]]
-                for pt in valid_pts[1:]:
+                for pt in valid_pts[1:-1]:
                     if v2_dist(pt, clean[-1]) >= 1e-4:
                         clean.append(pt)
+                if v2_dist(valid_pts[-1], clean[-1]) >= 1e-4:
+                    clean.append(valid_pts[-1])
+                elif not is_closed_edge:
+                    # Keep exact endpoint so adjacent edges meet without gaps
+                    clean[-1] = valid_pts[-1]
+                else:
+                    clean.append(valid_pts[-1])
                         
                 if len(clean) < 2:
                     continue
+
+                # Skip degenerate micro-edges that would fail line creation
+                if not is_closed_edge and len(clean) == 2 and v2_dist(clean[0], clean[1]) < 1e-4:
+                    continue
                     
-                # Smart RDP point reduction: straight lines get 2 points, curves get lightweight smooth points
-                simplified = rdp_smart(clean, straight_tol=0.005, curve_tol=0.005)
+                # Smart RDP point reduction at 0.01 mm precision (0.001 cm)
+                simplified = rdp_smart(clean, straight_tol=0.001, curve_tol=0.001)
                 
-                if len(simplified) == 2:
+                if not is_closed_edge and len(simplified) == 2:
+                    if v2_dist(simplified[0], simplified[1]) < 1e-4:
+                        continue
                     pA = adsk.core.Point3D.create(simplified[0][0], simplified[0][1], 0.0)
                     pB = adsk.core.Point3D.create(simplified[1][0], simplified[1][1], 0.0)
                     curve = sketch.sketchCurves.sketchLines.addByTwoPoints(pA, pB)
                     splines.append(curve)
                 else:
-                    pts_col = adsk.core.ObjectCollection.create()
-                    for p in simplified:
-                        pts_col.add(adsk.core.Point3D.create(p[0], p[1], 0.0))
-                        
-                    curve = sketch.sketchCurves.sketchFittedSplines.add(pts_col)
-                    splines.append(curve)
+                    if is_closed_edge and len(simplified) >= 4 and v2_dist(simplified[0], simplified[-1]) < 1e-3:
+                        pts_col = adsk.core.ObjectCollection.create()
+                        for p in simplified[:-1]:
+                            pts_col.add(adsk.core.Point3D.create(p[0], p[1], 0.0))
+                        curve = sketch.sketchCurves.sketchFittedSplines.add(pts_col)
+                        curve.isClosed = True
+                        closed_single = True
+                        splines.append(curve)
+                    else:
+                        pts_col = adsk.core.ObjectCollection.create()
+                        for p in simplified:
+                            pts_col.add(adsk.core.Point3D.create(p[0], p[1], 0.0))
+                        curve = sketch.sketchCurves.sketchFittedSplines.add(pts_col)
+                        splines.append(curve)
                 
-            if len(splines) > 0:
+            if len(splines) > 1 or (len(splines) == 1 and not closed_single):
                 for i in range(len(splines)):
                     s1 = splines[i]
                     s2 = splines[(i + 1) % len(splines)]
@@ -885,9 +978,12 @@ class SleekUnfoldInputChangedHandler(adsk.core.InputChangedEventHandler):
             inputs = cmd.commandInputs
             selection_input = inputs.itemById('faceSelect')
             slider_input = inputs.itemById('distortionBalance')
+            status_input = inputs.itemById('unfoldStatus')
 
             if not selection_input or selection_input.selectionCount == 0:
                 clear_preview()
+                if status_input:
+                    status_input.formattedText = 'Select a face to preview.'
                 app.activeViewport.refresh()
                 return
 
@@ -899,11 +995,13 @@ class SleekUnfoldInputChangedHandler(adsk.core.InputChangedEventHandler):
 
             if not faces:
                 clear_preview()
+                if status_input:
+                    status_input.formattedText = 'Select a face to preview.'
                 app.activeViewport.refresh()
                 return
 
             distortion_balance = slider_input.valueOne if slider_input else 50.0
-            update_preview(app, faces, distortion_balance)
+            update_preview(app, faces, distortion_balance, status_input)
         except Exception:
             clear_preview()
             app.activeViewport.refresh()
@@ -920,6 +1018,7 @@ class SleekUnfoldExecutePreviewHandler(adsk.core.CommandEventHandler):
             inputs = cmd.commandInputs
             selection_input = inputs.itemById('faceSelect')
             slider_input = inputs.itemById('distortionBalance')
+            status_input = inputs.itemById('unfoldStatus')
 
             if not selection_input or selection_input.selectionCount == 0:
                 clear_preview()
@@ -938,7 +1037,7 @@ class SleekUnfoldExecutePreviewHandler(adsk.core.CommandEventHandler):
                 return
 
             distortion_balance = slider_input.valueOne if slider_input else 50.0
-            update_preview(app, faces, distortion_balance)
+            update_preview(app, faces, distortion_balance, status_input)
         except Exception:
             clear_preview()
             app.activeViewport.refresh()
@@ -1031,6 +1130,10 @@ class SleekUnfoldCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
                 'distortionBalance', 'Distortion Balance', '', 0.0, 100.0, False)
             slider.valueOne = 50.0
             slider.setText('0% Area Preserving', '100% Angle Preserving')
+
+            status_box = inputs.addTextBoxCommandInput(
+                'unfoldStatus', 'Status', 'Select a face to preview.', 3, True)
+            status_box.isFullWidth = True
 
         except Exception as e:
             adsk.core.Application.get().userInterface.messageBox(
