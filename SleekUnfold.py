@@ -4,6 +4,7 @@
 import adsk.core
 import adsk.fusion
 import math
+import os
 import re
 import traceback
 
@@ -1143,6 +1144,29 @@ class SleekUnfoldCommandCreatedHandler(adsk.core.CommandCreatedEventHandler):
 # Add-In Entry Points (Fast Startup Demand-Loading: < 0.005s load overhead)
 # ------------------------------------------------------------------------------
 
+def _resolve_resource_folder():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (
+        os.path.join(script_dir, 'resources'),
+        os.path.join(script_dir, 'SleekUnfold', 'resources'),
+        script_dir,
+    ):
+        if os.path.isdir(candidate):
+            return candidate
+    return ''
+
+
+def _resolve_help_location():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (
+        os.path.join(script_dir, 'docs', 'QuickStart.html'),
+        os.path.join(script_dir, 'SleekUnfold', 'docs', 'QuickStart.html'),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return ''
+
+
 def run(context):
     ui = None
     try:
@@ -1153,9 +1177,12 @@ def run(context):
         stop(context)
 
         # Demand-loaded UI creation
+        resource_folder = _resolve_resource_folder()
         cmd_def = ui.commandDefinitions.addButtonDefinition(
-            CMD_ID, CMD_NAME, CMD_Description, './resources')
-        cmd_def.helpLocation = './docs/QuickStart.html'
+            CMD_ID, CMD_NAME, CMD_Description, resource_folder)
+        help_location = _resolve_help_location()
+        if help_location:
+            cmd_def.helpLocation = help_location
 
         on_created = SleekUnfoldCommandCreatedHandler()
         cmd_def.commandCreated.add(on_created)
