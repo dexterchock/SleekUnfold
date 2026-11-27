@@ -340,6 +340,115 @@ def _unroll_planar(face):
     return loops_2d
 
 
+def _unroll_uv_isometric(face, samples=400):
+    """Exact 1:1 UV arc-length unroll for cylindrical/extruded single-curvature faces (outer + inner loops)."""
+    evaluator = face.evaluator
+    bbox = evaluator.parametricRange()
+    if not bbox:
+        return None
+
+    u_min, u_max = bbox.minPoint.x, bbox.maxPoint.x
+    v_min, v_max = bbox.minPoint.y, bbox.maxPoint.y
+    if abs(u_max - u_min) < 1e-6 or abs(v_max - v_min) < 1e-6:
+        return None
+
+    u_mid = (u_min + u_max) * 0.5
+    v_mid = (v_min + v_max) * 0.5
+    mid_param = adsk.core.Point2D.create(u_mid, v_mid)
+
+    # Verify U and V are orthogonal (extruded curve / cylinder)
+    ok, du, dv = evaluator.getFirstDerivative(mid_param)
+    if not ok:
+        return None
+    du_v = (du.x, du.y, du.z)
+    dv_v = (dv.x, dv.y, dv.z)
+    cos_ang = abs(v3_dot(du_v, dv_v)) / (v3_norm_safe(du_v) * v3_norm_safe(dv_v))
+    if cos_ang > 0.02:
+        return None
+
+    # Check handedness against outward face normal to avoid mirroring
+    flip_u = False
+    n_ok, n_mid = evaluator.getNormalAtParameter(mid_param)
+    if n_ok and n_mid:
+        n_out = (n_mid.x, n_mid.y, n_mid.z)
+        if face.isParamReversed:
+            n_out = v3_scale(n_out, -1.0)
+        if v3_dot(v3_cross(du_v, dv_v), n_out) < 0.0:
+            flip_u = True
+
+    def build_arc_table(is_u, fixed_val):
+        params = []
+        for k in range(samples + 1):
+            frac = k / float(samples)
+            if is_u:
+                params.append(adsk.core.Point2D.create(u_min + (u_max - u_min) * frac, fixed_val))
+            else:
+                params.append(adsk.core.Point2D.create(fixed_val, v_min + (v_max - v_min) * frac))
+        s_ok, pts = evaluator.getPointsAtParameters(params)
+        if not s_ok or len(pts) != samples + 1:
+            return None
+        table = [0.0]
+        for k in range(samples):
+            p0, p1 = pts[k], pts[k + 1]
+            table.append(table[-1] + v3_dist((p0.x, p0.y, p0.z), (p1.x, p1.y, p1.z)))
+        return table
+
+    s_u = build_arc_table(True, v_mid)
+    s_v = build_arc_table(False, u_mid)
+    s_u_min = build_arc_table(True, v_min)
+    s_u_max = build_arc_table(True, v_max)
+    s_v_min = build_arc_table(False, u_min)
+    s_v_max = build_arc_table(False, u_max)
+    if not s_u or not s_v or not s_u_min or not s_u_max or not s_v_min or not s_v_max:
+        return None
+    if s_u[-1] < 1e-6 or s_v[-1] < 1e-6:
+        return None
+
+    # Ensure constant arc lengths across opposite edges (accepts cylinders/extrusions, rejects cones/spheres)
+    if (abs(s_u_min[-1] - s_u[-1]) / s_u[-1] > 0.01 or
+            abs(s_u_max[-1] - s_u[-1]) / s_u[-1] > 0.01 or
+            abs(s_v_min[-1] - s_v[-1]) / s_v[-1] > 0.01 or
+            abs(s_v_max[-1] - s_v[-1]) / s_v[-1] > 0.01):
+        return None
+
+    def interp(val, lo, hi, table):
+        t = max(0.0, min(1.0, (val - lo) / (hi - lo)))
+        idx_f = t * (len(table) - 1)
+        i0 = int(idx_f)
+        i1 = min(i0 + 1, len(table) - 1)
+        return table[i0] + (table[i1] - table[i0]) * (idx_f - i0)
+
+    outer_loop = None
+    inner_loops = []
+    for loop in face.loops:
+        if loop.isOuter:
+            outer_loop = loop
+        else:
+            inner_loops.append(loop)
+    all_loops = ([outer_loop] if outer_loop else []) + inner_loops
+
+    loops_2d = []
+    for loop in all_loops:
+        path_data = _extract_loop_path_data(loop, face)
+        loop_2d = []
+        for edge_data in path_data:
+            pts3d = [adsk.core.Point3D.create(p[0], p[1], p[2]) for p in edge_data['pts']]
+            p_ok, uv_pts = evaluator.getParametersAtPoints(pts3d)
+            if not p_ok or len(uv_pts) != len(pts3d):
+                return None
+            edge_2d = []
+            for uv in uv_pts:
+                x = interp(uv.x, u_min, u_max, s_u)
+                if flip_u:
+                    x = s_u[-1] - x
+                y = interp(uv.y, v_min, v_max, s_v)
+                edge_2d.append((x, y))
+            loop_2d.append(edge_2d)
+        loops_2d.append(loop_2d)
+
+    return loops_2d
+
+
 def unroll_exact_cad_boundary(face, distortion_balance=50.0):
     """
     Pure mathematical boundary tracer. Extracts exact CAD edges for outer and inner loops,
@@ -349,6 +458,14 @@ def unroll_exact_cad_boundary(face, distortion_balance=50.0):
     try:
         if face.geometry.surfaceType == adsk.core.SurfaceTypes.PlaneSurfaceType:
             return _unroll_planar(face)
+    except Exception:
+        pass
+
+    # 2. Exact 1:1 UV Arc-Length Handling for single-curvature faces (outer + inner loops)
+    try:
+        uv_loops = _unroll_uv_isometric(face)
+        if uv_loops:
+            return uv_loops
     except Exception:
         pass
 
